@@ -6,15 +6,15 @@ from datetime import datetime
 
 video_capture = cv2.VideoCapture(0)
 
-devangi_img = face_recognition.load_image_file("faces/devangi.jpeg")
+devangi_img = face_recognition.load_image_file("devangi.jpeg")
 
 # Encoding-> convert image into numbers
 devangi_encoding = face_recognition.face_encodings(devangi_img)[0]
 
-devid_img = face_recognition.load_image_file("faces/devid.jpg")
+devid_img = face_recognition.load_image_file("devid.jpg")
 devid_encoding = face_recognition.face_encodings(devid_img)[0]
 
-Shivi_img = face_recognition.load_image_file("faces/Shivi.jpg")
+Shivi_img = face_recognition.load_image_file("Shivi.jpg")
 Shivi_encoding = face_recognition.face_encodings(Shivi_img)[0]
 
 known_face_encodings = [devangi_encoding , devid_encoding , Shivi_encoding]
