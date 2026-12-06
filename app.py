@@ -3,11 +3,10 @@ import io
 from datetime import datetime
 from pathlib import Path
 
-import cv2
 import face_recognition
 import numpy as np
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 BASE_DIR = Path(__file__).resolve().parent
 KNOWN_FACES = [
@@ -35,11 +34,17 @@ def load_known_faces():
 
 def recognize_faces(image_rgb: np.ndarray, known_encodings, known_names):
     """Detect and match faces in an RGB image, returning annotated image and matched names."""
-    small_frame = cv2.resize(image_rgb, (0, 0), fx=0.25, fy=0.25)
+    pil_full = Image.fromarray(image_rgb)
+    small_w = max(1, pil_full.width // 4)
+    small_h = max(1, pil_full.height // 4)
+    small_frame = np.array(pil_full.resize((small_w, small_h)))
+
     face_locations = face_recognition.face_locations(small_frame)
     face_encodings = face_recognition.face_encodings(small_frame, face_locations)
 
-    annotated = image_rgb.copy()
+    annotated = pil_full.copy()
+    draw = ImageDraw.Draw(annotated)
+    font = ImageFont.load_default()
     recognized_names = []
 
     for (top, right, bottom, left), face_encoding in zip(face_locations, face_encodings):
@@ -58,18 +63,11 @@ def recognize_faces(image_rgb: np.ndarray, known_encodings, known_names):
         left *= 4
 
         color = (0, 200, 0) if name != "Unknown" else (220, 50, 50)
-        cv2.rectangle(annotated, (left, top), (right, bottom), color, 2)
-        cv2.putText(
-            annotated,
-            f"{name} Present" if name != "Unknown" else "Unknown",
-            (left, max(top - 10, 25)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.9,
-            color,
-            2,
-        )
+        draw.rectangle([left, top, right, bottom], outline=color, width=3)
+        label = f"{name} Present" if name != "Unknown" else "Unknown"
+        draw.text((left, max(top - 16, 4)), label, fill=color, font=font)
 
-    return annotated, recognized_names
+    return np.array(annotated), recognized_names
 
 
 def build_csv_bytes(records):
@@ -162,13 +160,11 @@ with tab_resizer:
 
     if img_source is not None:
         orig_img = Image.open(img_source).convert("RGB")
-        orig_np = np.array(orig_img)
-        new_width = max(1, int(scale_percent * orig_np.shape[1] / 100))
-        new_height = max(1, int(scale_percent * orig_np.shape[0] / 100))
-        resized_np = cv2.resize(orig_np, (new_width, new_height))
-        resized_pil = Image.fromarray(resized_np)
+        new_width = max(1, int(scale_percent * orig_img.width / 100))
+        new_height = max(1, int(scale_percent * orig_img.height / 100))
+        resized_pil = orig_img.resize((new_width, new_height), Image.Resampling.LANCZOS)
 
-        st.caption(f"Original: {orig_np.shape[1]}x{orig_np.shape[0]} -> Resized: {new_width}x{new_height}")
+        st.caption(f"Original: {orig_img.width}x{orig_img.height} -> Resized: {new_width}x{new_height}")
         st.image(resized_pil, caption="Resized Image", use_container_width=True)
 
         out_buf = io.BytesIO()
