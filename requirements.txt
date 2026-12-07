@@ -2,4 +2,5 @@ setuptools<81
 numpy
 Pillow
 streamlit
-face_recognition
+dlib-bin
+face_recognition_models

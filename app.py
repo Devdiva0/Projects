@@ -3,7 +3,8 @@ import io
 from datetime import datetime
 from pathlib import Path
 
-import face_recognition
+import dlib
+import face_recognition_models
 import numpy as np
 import streamlit as st
 from PIL import Image, ImageDraw, ImageFont
@@ -17,6 +18,32 @@ KNOWN_FACES = [
 
 
 @st.cache_resource
+def load_models():
+    """Load dlib face detector, 5-point landmark predictor, and ResNet face encoder."""
+    detector = dlib.get_frontal_face_detector()
+    pose_predictor = dlib.shape_predictor(
+        face_recognition_models.pose_predictor_five_point_model_location()
+    )
+    face_encoder = dlib.face_recognition_model_v1(
+        face_recognition_models.face_recognition_model_location()
+    )
+    return detector, pose_predictor, face_encoder
+
+
+def compute_face_encodings(image_rgb: np.ndarray, rects=None):
+    """Return (rects, 128-D face encodings) for all detected faces in an RGB numpy array."""
+    detector, pose_predictor, face_encoder = load_models()
+    if rects is None:
+        rects = detector(image_rgb, 1)
+    encodings = []
+    for rect in rects:
+        landmarks = pose_predictor(image_rgb, rect)
+        descriptor = face_encoder.compute_face_descriptor(image_rgb, landmarks, 1)
+        encodings.append(np.array(descriptor))
+    return rects, encodings
+
+
+@st.cache_resource
 def load_known_faces():
     """Load and encode reference face images once per app session."""
     encodings = []
@@ -24,43 +51,41 @@ def load_known_faces():
     for name, path in KNOWN_FACES:
         if not path.exists():
             continue
-        image = face_recognition.load_image_file(str(path))
-        face_encs = face_recognition.face_encodings(image)
+        image = np.array(Image.open(path).convert("RGB"))
+        _, face_encs = compute_face_encodings(image)
         if face_encs:
             encodings.append(face_encs[0])
             names.append(name)
     return encodings, names
 
 
-def recognize_faces(image_rgb: np.ndarray, known_encodings, known_names):
+def recognize_faces(image_rgb: np.ndarray, known_encodings, known_names, tolerance: float = 0.6):
     """Detect and match faces in an RGB image, returning annotated image and matched names."""
     pil_full = Image.fromarray(image_rgb)
     small_w = max(1, pil_full.width // 4)
     small_h = max(1, pil_full.height // 4)
     small_frame = np.array(pil_full.resize((small_w, small_h)))
 
-    face_locations = face_recognition.face_locations(small_frame)
-    face_encodings = face_recognition.face_encodings(small_frame, face_locations)
+    rects, face_encodings = compute_face_encodings(small_frame)
 
     annotated = pil_full.copy()
     draw = ImageDraw.Draw(annotated)
     font = ImageFont.load_default()
     recognized_names = []
 
-    for (top, right, bottom, left), face_encoding in zip(face_locations, face_encodings):
+    for rect, face_encoding in zip(rects, face_encodings):
         name = "Unknown"
         if known_encodings:
-            matches = face_recognition.compare_faces(known_encodings, face_encoding)
-            distances = face_recognition.face_distance(known_encodings, face_encoding)
+            distances = np.linalg.norm(np.array(known_encodings) - face_encoding, axis=1)
             best_idx = int(np.argmin(distances))
-            if matches[best_idx]:
+            if distances[best_idx] <= tolerance:
                 name = known_names[best_idx]
                 recognized_names.append(name)
 
-        top *= 4
-        right *= 4
-        bottom *= 4
-        left *= 4
+        top = max(0, rect.top() * 4)
+        right = min(pil_full.width, rect.right() * 4)
+        bottom = min(pil_full.height, rect.bottom() * 4)
+        left = max(0, rect.left() * 4)
 
         color = (0, 200, 0) if name != "Unknown" else (220, 50, 50)
         draw.rectangle([left, top, right, bottom], outline=color, width=3)
@@ -109,7 +134,7 @@ with tab_attendance:
         with st.spinner("Recognizing faces..."):
             annotated_img, matched = recognize_faces(rgb_img, known_encodings, known_names)
 
-        st.image(annotated_img, caption="Detection Result", use_container_width=True)
+        st.image(annotated_img, caption="Detection Result", width="stretch")
 
         if matched:
             now_str = datetime.now().strftime("%H:%M:%S")
@@ -165,7 +190,7 @@ with tab_resizer:
         resized_pil = orig_img.resize((new_width, new_height), Image.Resampling.LANCZOS)
 
         st.caption(f"Original: {orig_img.width}x{orig_img.height} -> Resized: {new_width}x{new_height}")
-        st.image(resized_pil, caption="Resized Image", use_container_width=True)
+        st.image(resized_pil, caption="Resized Image", width="stretch")
 
         out_buf = io.BytesIO()
         resized_pil.save(out_buf, format="JPEG")
