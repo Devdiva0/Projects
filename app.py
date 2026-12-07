@@ -1,13 +1,17 @@
 import csv
 import io
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
+import av
 import dlib
 import face_recognition_models
 import numpy as np
 import streamlit as st
 from PIL import Image, ImageDraw, ImageFont
+from streamlit_webrtc import VideoProcessorBase, WebRtcMode, webrtc_streamer
 
 BASE_DIR = Path(__file__).resolve().parent
 KNOWN_FACES = [
@@ -30,11 +34,10 @@ def load_models():
     return detector, pose_predictor, face_encoder
 
 
-def compute_face_encodings(image_rgb: np.ndarray, rects=None):
+def compute_face_encodings(image_rgb: np.ndarray):
     """Return (rects, 128-D face encodings) for all detected faces in an RGB numpy array."""
     detector, pose_predictor, face_encoder = load_models()
-    if rects is None:
-        rects = detector(image_rgb, 1)
+    rects = detector(image_rgb, 1)
     encodings = []
     for rect in rects:
         landmarks = pose_predictor(image_rgb, rect)
@@ -59,40 +62,110 @@ def load_known_faces():
     return encodings, names
 
 
-def recognize_faces(image_rgb: np.ndarray, known_encodings, known_names, tolerance: float = 0.6):
-    """Detect and match faces in an RGB image, returning annotated image and matched names."""
-    pil_full = Image.fromarray(image_rgb)
-    small_w = max(1, pil_full.width // 4)
-    small_h = max(1, pil_full.height // 4)
-    small_frame = np.array(pil_full.resize((small_w, small_h)))
+class AttendanceState:
+    """Thread-safe attendance store shared between the WebRTC callback and Streamlit UI."""
 
-    rects, face_encodings = compute_face_encodings(small_frame)
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.records = []
+        self.present_names = set()
+        self.last_status = None  # ("success" | "info" | "error", message)
 
-    annotated = pil_full.copy()
-    draw = ImageDraw.Draw(annotated)
-    font = ImageFont.load_default()
-    recognized_names = []
+    def record_detections(self, labels):
+        now_str = datetime.now().strftime("%H:%M:%S")
+        with self.lock:
+            if not labels:
+                return
+            if "Unauthorized User" in labels:
+                self.last_status = ("error", "Unauthorized User detected!")
+            registered = [lbl for lbl in labels if lbl != "Unauthorized User"]
+            newly_marked = []
+            for name in registered:
+                if name not in self.present_names:
+                    self.present_names.add(name)
+                    self.records.append({"Name": name, "Time": now_str})
+                    newly_marked.append(name)
+            if newly_marked:
+                self.last_status = ("success", f"Marked present: {', '.join(newly_marked)}")
+            elif registered and "Unauthorized User" not in labels:
+                unique = list(dict.fromkeys(registered))
+                self.last_status = ("info", f"Already marked present: {', '.join(unique)}")
 
-    for rect, face_encoding in zip(rects, face_encodings):
-        name = "Unknown"
-        if known_encodings:
-            distances = np.linalg.norm(np.array(known_encodings) - face_encoding, axis=1)
-            best_idx = int(np.argmin(distances))
-            if distances[best_idx] <= tolerance:
-                name = known_names[best_idx]
-                recognized_names.append(name)
+    def snapshot(self):
+        with self.lock:
+            return list(self.records), self.last_status
 
-        top = max(0, rect.top() * 4)
-        right = min(pil_full.width, rect.right() * 4)
-        bottom = min(pil_full.height, rect.bottom() * 4)
-        left = max(0, rect.left() * 4)
+    def reset(self):
+        with self.lock:
+            self.records.clear()
+            self.present_names.clear()
+            self.last_status = None
 
-        color = (0, 200, 0) if name != "Unknown" else (220, 50, 50)
-        draw.rectangle([left, top, right, bottom], outline=color, width=3)
-        label = f"{name} Present" if name != "Unknown" else "Unknown"
-        draw.text((left, max(top - 16, 4)), label, fill=color, font=font)
 
-    return np.array(annotated), recognized_names
+@st.cache_resource
+def get_attendance_state():
+    return AttendanceState()
+
+
+class FaceAttendanceProcessor(VideoProcessorBase):
+    """Automatically detects faces in live camera frames and marks attendance."""
+
+    def __init__(self, known_encodings, known_names, state: AttendanceState, tolerance: float = 0.6):
+        self.known_encodings = known_encodings
+        self.known_names = known_names
+        self.state = state
+        self.tolerance = tolerance
+        self.last_check_ts = 0.0
+        self.cached_boxes = []  # list of (left, top, right, bottom, label, color)
+        self.font = ImageFont.load_default()
+
+    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+        img_rgb = frame.to_ndarray(format="rgb24")
+        now = time.monotonic()
+
+        if now - self.last_check_ts >= 0.6:
+            self.last_check_ts = now
+            pil_full = Image.fromarray(img_rgb)
+            small_w = max(1, pil_full.width // 4)
+            small_h = max(1, pil_full.height // 4)
+            small_frame = np.array(pil_full.resize((small_w, small_h)))
+
+            rects, face_encodings = compute_face_encodings(small_frame)
+            boxes = []
+            detected_labels = []
+
+            for rect, face_encoding in zip(rects, face_encodings):
+                label = "Unauthorized User"
+                if self.known_encodings:
+                    distances = np.linalg.norm(
+                        np.array(self.known_encodings) - face_encoding, axis=1
+                    )
+                    best_idx = int(np.argmin(distances))
+                    if distances[best_idx] <= self.tolerance:
+                        label = self.known_names[best_idx]
+
+                detected_labels.append(label)
+                top = max(0, rect.top() * 4)
+                right = min(pil_full.width, rect.right() * 4)
+                bottom = min(pil_full.height, rect.bottom() * 4)
+                left = max(0, rect.left() * 4)
+                color = (0, 200, 0) if label != "Unauthorized User" else (220, 50, 50)
+                boxes.append((left, top, right, bottom, label, color))
+
+            self.cached_boxes = boxes
+            if detected_labels:
+                self.state.record_detections(detected_labels)
+
+        if self.cached_boxes:
+            pil_out = Image.fromarray(img_rgb)
+            draw = ImageDraw.Draw(pil_out)
+            for left, top, right, bottom, label, color in self.cached_boxes:
+                draw.rectangle([left, top, right, bottom], outline=color, width=3)
+                text = f"{label} Present" if label != "Unauthorized User" else "Unauthorized User"
+                draw.text((left, max(top - 16, 4)), text, fill=color, font=self.font)
+            img_rgb = np.array(pil_out)
+
+        return av.VideoFrame.from_ndarray(img_rgb, format="rgb24")
 
 
 def build_csv_bytes(records):
@@ -112,64 +185,56 @@ tab_attendance, tab_resizer = st.tabs(["Face Recognition Attendance", "Image Res
 
 with tab_attendance:
     known_encodings, known_names = load_known_faces()
+    attendance_state = get_attendance_state()
 
-    if "attendance" not in st.session_state:
-        st.session_state["attendance"] = []
-    if "present_names" not in st.session_state:
-        st.session_state["present_names"] = set()
-
-    st.caption(f"Loaded reference faces: {', '.join(known_names) if known_names else 'None'}")
-
-    source_mode = st.radio("Input source", ["Camera", "Upload Image"], horizontal=True)
-    uploaded = (
-        st.camera_input("Take a photo for attendance")
-        if source_mode == "Camera"
-        else st.file_uploader("Upload a photo", type=["jpg", "jpeg", "png"])
+    st.caption(
+        f"Registered users: {', '.join(known_names) if known_names else 'None'} | "
+        "Stand in front of the camera for automatic attendance."
     )
 
-    if uploaded is not None:
-        pil_img = Image.open(uploaded).convert("RGB")
-        rgb_img = np.array(pil_img)
+    webrtc_streamer(
+        key="face-attendance",
+        mode=WebRtcMode.SENDRECV,
+        rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]},
+        media_stream_constraints={"video": True, "audio": False},
+        video_processor_factory=lambda: FaceAttendanceProcessor(
+            known_encodings, known_names, attendance_state
+        ),
+        async_processing=True,
+    )
 
-        with st.spinner("Recognizing faces..."):
-            annotated_img, matched = recognize_faces(rgb_img, known_encodings, known_names)
-
-        st.image(annotated_img, caption="Detection Result", width="stretch")
-
-        if matched:
-            now_str = datetime.now().strftime("%H:%M:%S")
-            newly_marked = []
-            for name in matched:
-                if name not in st.session_state["present_names"]:
-                    st.session_state["present_names"].add(name)
-                    st.session_state["attendance"].append({"Name": name, "Time": now_str})
-                    newly_marked.append(name)
-            if newly_marked:
-                st.success(f"Marked present: {', '.join(newly_marked)}")
+    @st.fragment(run_every=2)
+    def render_attendance_panel():
+        records, last_status = attendance_state.snapshot()
+        if last_status:
+            kind, msg = last_status
+            if kind == "success":
+                st.success(msg)
+            elif kind == "error":
+                st.error(msg)
             else:
-                st.info(f"Already marked present: {', '.join(dict.fromkeys(matched))}")
-        else:
-            st.warning("No known faces recognized in this image.")
+                st.info(msg)
 
-    st.subheader("Attendance Log")
-    if st.session_state["attendance"]:
-        st.table(st.session_state["attendance"])
-        today = datetime.now().strftime("%Y-%m-%d")
-        col1, col2 = st.columns(2)
-        with col1:
-            st.download_button(
-                "Download Attendance CSV",
-                data=build_csv_bytes(st.session_state["attendance"]),
-                file_name=f"{today}.csv",
-                mime="text/csv",
-            )
-        with col2:
-            if st.button("Reset Attendance"):
-                st.session_state["attendance"] = []
-                st.session_state["present_names"] = set()
-                st.rerun()
-    else:
-        st.write("No attendance recorded yet.")
+        st.subheader("Attendance Log")
+        if records:
+            st.table(records)
+            today = datetime.now().strftime("%Y-%m-%d")
+            col1, col2 = st.columns(2)
+            with col1:
+                st.download_button(
+                    "Download Attendance CSV",
+                    data=build_csv_bytes(records),
+                    file_name=f"{today}.csv",
+                    mime="text/csv",
+                )
+            with col2:
+                if st.button("Reset Attendance"):
+                    attendance_state.reset()
+                    st.rerun()
+        else:
+            st.write("No attendance recorded yet.")
+
+    render_attendance_panel()
 
 with tab_resizer:
     st.subheader("Image Resizer")

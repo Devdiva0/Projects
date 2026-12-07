@@ -2,5 +2,6 @@ setuptools<81
 numpy
 Pillow
 streamlit
+streamlit-webrtc
 dlib-bin
 face_recognition_models
